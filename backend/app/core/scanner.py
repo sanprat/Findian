@@ -4,9 +4,25 @@ import logging
 import json
 import redis
 import os
+from datetime import datetime, time as dt_time
+try:
+    from zoneinfo import ZoneInfo
+except ImportError:
+    from backports.zoneinfo import ZoneInfo
 from app.core.market_data import MarketDataService
 
 logger = logging.getLogger(__name__)
+
+
+def _get_ist_time():
+    """Get current time in IST (Indian Standard Time)"""
+    try:
+        utc_now = datetime.now(ZoneInfo('UTC'))
+        ist = utc_now.astimezone(ZoneInfo('Asia/Kolkata'))
+        return ist
+    except:
+        # Fallback if zoneinfo not available
+        return datetime.now()
 
 class MarketScannerService:
     def __init__(self, market_data_service: MarketDataService):
@@ -33,13 +49,18 @@ class MarketScannerService:
         """Starts the scanner loop in a separate thread."""
         if not self.is_running:
             self.is_running = True
-            
-            # Pre-fetch baselines in background (don't block heavily)
-            threading.Thread(target=self._fetch_historical_baselines, daemon=True).start()
-            
-            self._thread = threading.Thread(target=self._snapshot_loop, daemon=True)
-            self._thread.start()
-            logger.info("🚀 Market Scanner Thread Started")
+            try:
+                # Pre-fetch baselines in background (don't block heavily)
+                threading.Thread(target=self._fetch_historical_baselines, daemon=True).start()
+
+                self._thread = threading.Thread(target=self._snapshot_loop, daemon=True)
+                self._thread.start()
+                logger.info("🚀 Market Scanner Thread Started")
+            except Exception as e:
+                logger.error(f"❌ Failed to start scanner thread: {e}")
+                import traceback
+                logger.error(traceback.format_exc())
+                self.is_running = False
 
     def _fetch_historical_baselines(self):
         """
@@ -99,46 +120,66 @@ class MarketScannerService:
     def _snapshot_loop(self):
         """
         Runs continuously in background thread.
+        During market hours: Uses SmartAPI via market_data service
+        After hours: Uses yfinance for daily snapshot (once per day)
         """
         logger.info("ℹ️ Scanner Loop Running...")
         import yfinance as yf
         import pandas as pd
         from datetime import datetime, time as dt_time
-        
+
+        # Track last fetch date to avoid redundant yfinance calls
+        last_fetch_date = None
+        history_map = {}
+        fetch_failures = 0
+        MAX_FAILURES = 3
+
         while self.is_running:
             try:
                 # Check if market is open (Mon-Fri, 9:15 AM - 3:30 PM IST)
-                now = datetime.now()
+                now = _get_ist_time()
                 is_weekend = now.weekday() >= 5  # Saturday=5, Sunday=6
                 market_start = dt_time(9, 15)
                 market_end = dt_time(15, 30)
                 is_market_hours = market_start <= now.time() <= market_end and not is_weekend
-                
-                # 1. BATCH FETCH HISTORY (For Indicators and weekend data)
-                tickers_list = [f"{sym}.NS" for sym in self.symbols]
-                tickers_str = " ".join(tickers_list)
-                history_map = {}
-                try:
-                    # Optimized batch fetch
-                    data = yf.download(tickers_str, period="1mo", threads=True, group_by='ticker', progress=False)
-                    for sym in self.symbols:
-                        try:
-                            # yfinance logic to extract DF for symbol
+                current_date = now.date()
+
+                # Fetch historical data ONCE per day (after market close or on weekends)
+                if not is_market_hours and last_fetch_date != current_date:
+                    logger.info(f"📥 Fetching historical data for {len(self.symbols)} stocks (once daily)...")
+                    try:
+                        tickers_list = [f"{sym}.NS" for sym in self.symbols]
+                        tickers_str = " ".join(tickers_list)
+                        history_map = {}
+                        
+                        # Optimized batch fetch
+                        data = yf.download(tickers_str, period="1mo", threads=True, group_by='ticker', progress=False)
+                        for sym in self.symbols:
                             try:
-                                df = data[f"{sym}.NS"] if len(self.symbols) > 1 else data
-                            except KeyError:
-                                df = None
-                                
-                            if df is not None and not df.empty:
-                                # Clean MultiIndex cols if present
-                                if isinstance(df.columns, pd.MultiIndex):
-                                    df.columns = df.columns.droplevel(1)
-                                history_map[sym] = df
-                        except Exception as e:
-                            logger.debug(f"History parse error for {sym}: {e}")
-                            pass
-                except Exception as e:
-                    logger.warning(f"Batch History Fetch Failed: {e}")
+                                try:
+                                    df = data[f"{sym}.NS"] if len(self.symbols) > 1 else data
+                                except KeyError:
+                                    df = None
+
+                                if df is not None and not df.empty:
+                                    if isinstance(df.columns, pd.MultiIndex):
+                                        df.columns = df.columns.droplevel(1)
+                                    history_map[sym] = df
+                            except Exception as e:
+                                logger.debug(f"History parse error for {sym}: {e}")
+                                pass
+                        
+                        last_fetch_date = current_date
+                        fetch_failures = 0
+                        logger.info(f"✅ Historical data fetched for {len(history_map)} stocks")
+                        
+                    except Exception as e:
+                        logger.error(f"❌ Historical fetch failed: {e}")
+                        fetch_failures += 1
+                        if fetch_failures >= MAX_FAILURES:
+                            logger.warning(f"⚠️ {fetch_failures} yfinance failures - rate limit likely. Waiting 1 hour.")
+                            time.sleep(3600)
+                            fetch_failures = 0
 
                 count = 0
                 for sym in self.symbols:
@@ -150,24 +191,25 @@ class MarketScannerService:
                         if is_market_hours:
                             # Market is open - use live quotes
                             quote = self.md.get_quote(sym)
-                            if quote:
+                            if quote and quote.get('ltp') is not None:
                                 ltp = quote['ltp']
-                                prev_close = quote['close']
-                                change_pct = ((ltp - prev_close) / prev_close) * 100 if prev_close > 0 else 0
+                                prev_close = quote.get('close', 0)
+                                # Safe calculation with None checks
+                                change_pct = ((ltp - prev_close) / prev_close) * 100 if prev_close and prev_close > 0 else 0
                                  
-                                h52 = float(self.high_52w.get(sym, 0))
-                                l52 = float(self.low_52w.get(sym, 0))
-                                pct_52w = ((ltp - h52) / h52 * 100) if h52 > 0 else -100.0
+                                h52 = float(self.high_52w.get(sym, 0) or 0)
+                                l52 = float(self.low_52w.get(sym, 0) or 0)
+                                pct_52w = ((ltp - h52) / h52 * 100) if h52 and h52 > 0 else -100.0
 
                                 data_to_store = {
                                     "symbol": sym,
                                     "ltp": ltp,
                                     "change_percent": round(change_pct, 2),
-                                    "volume": quote.get('volume', 0),
-                                    "high": quote.get('high', 0),
-                                    "low": quote.get('low', 0),
+                                    "volume": quote.get('volume', 0) or 0,
+                                    "high": quote.get('high', 0) or 0,
+                                    "low": quote.get('low', 0) or 0,
                                     "prev_close": prev_close,
-                                    "avg_volume": int(self.avg_volumes.get(sym, 0)),
+                                    "avg_volume": int(self.avg_volumes.get(sym, 0) or 0),
                                     "high_52w": h52,
                                     "low_52w": l52,
                                     "pct_from_52w_high": round(pct_52w, 2)
@@ -235,16 +277,19 @@ class MarketScannerService:
                                          avg_loss = loss.ewm(com=13, adjust=False).mean()
 
                                          # Handle division by zero (no losses = strong uptrend)
-                                         rs = avg_gain / avg_loss if avg_loss.iloc[-1] > 0 else float('inf')
-
-                                         # Handle infinity case (RSI = 100 when rs is infinity)
-                                         if rs.iloc[-1] == float('inf'):
-                                             rsi_val = 100.0
+                                         avg_loss_val = avg_loss.iloc[-1]
+                                         if avg_loss_val and avg_loss_val > 0:
+                                             rs = avg_gain / avg_loss
+                                             # Handle infinity case (RSI = 100 when rs is infinity)
+                                             if rs.iloc[-1] == float('inf'):
+                                                 rsi_val = 100.0
+                                             else:
+                                                 df_calc['RSI_14'] = 100 - (100 / (1 + rs))
+                                                 val = df_calc['RSI_14'].iloc[-1]
+                                                 if not pd.isna(val):
+                                                     rsi_val = float(val)
                                          else:
-                                             df_calc['RSI_14'] = 100 - (100 / (1 + rs))
-                                             val = df_calc['RSI_14'].iloc[-1]
-                                             if not pd.isna(val):
-                                                 rsi_val = float(val)
+                                             rsi_val = 100.0  # No losses = strong uptrend
                              except Exception as e:
                                  # logger.warning(f"RSI Calc Error {sym}: {e}")
                                  logger.debug(f"RSI Calc Error {sym}: {e}")
@@ -256,7 +301,9 @@ class MarketScannerService:
                         data_to_store["timestamp"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                         
                         key = f"stock:{sym}"
-                        self.r.hset(key, mapping=data_to_store)
+                        # Filter out None values — Redis hset raises TypeError for NoneType
+                        clean_data = {k: v for k, v in data_to_store.items() if v is not None}
+                        self.r.hset(key, mapping=clean_data)
                         count += 1
                         
                     time.sleep(0.05) # Fast loop

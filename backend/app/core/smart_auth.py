@@ -121,6 +121,11 @@ class SmartApiAuth:
             logger.error(f"❌ Session refresh exception: {e}")
             return False
     
+    @property
+    def auth_token(self) -> Optional[str]:
+        """JWT token for WebSocket V2 authentication"""
+        return self.jwt_token
+    
     def get_tokens(self) -> Dict[str, str]:
         """
         Get all authentication tokens
@@ -130,6 +135,7 @@ class SmartApiAuth:
         """
         return {
             'jwt_token': self.jwt_token,
+            'auth_token': self.jwt_token,  # Alias for WebSocket
             'refresh_token': self.refresh_token,
             'feed_token': self.feed_token,
             'api_key': self.api_key,

@@ -3,6 +3,7 @@ import json
 import os
 import logging
 import time
+from html import escape
 from typing import Dict, Any
 from app.core.rag import rag_service
 from app.core.tools import tavily_client
@@ -14,12 +15,8 @@ class AIAlertInterpreter:
         self.api_key = os.getenv("ZAI_API_KEY")
         self.base_url = "https://open.bigmodel.cn/api/paas/v4/chat/completions"
         
-        # Models requested by user (Prioritized)
-        self.models = [
-            "GLM-4.7-Flash",     # Primary (latest)
-            "GLM-4.6V-Flash",   # Fallback
-            "GLM-4.5-Flash"     # Fallback
-        ]
+        # OPTIMIZED: Use only primary model for low latency
+        self.models = ["GLM-4.7-Flash"]  # Removed fallback models
         self.model = self.models[0] # Default to first
         
         self.cache = {} # Simple in-memory cache for token
@@ -128,7 +125,7 @@ class AIAlertInterpreter:
                         self.base_url, 
                         json=payload, 
                         headers=headers, 
-                        timeout=15.0
+                        timeout=6.0  # OPTIMIZED: Reduced from 15s to 6s
                     )
                     
                     if response.status_code != 200:
@@ -156,7 +153,7 @@ class AIAlertInterpreter:
                         return {
                             "intent": "MARKET_INFO",
                             "status": "MARKET_INFO",
-                            "data": {"answer": content}
+                            "data": {"answer": escape(content)}
                         }
 
             except Exception as e:
@@ -176,7 +173,7 @@ class AIAlertInterpreter:
 
 INTENTS: CHECK_PRICE, CREATE_ALERT, ADD_PORTFOLIO, SELL_PORTFOLIO,
 VIEW_PORTFOLIO, DELETE_PORTFOLIO, MARKET_INFO, CHECK_FUNDAMENTALS,
-ANALYZE_STOCK, EDUCATION, NEWS
+ANALYZE_STOCK, EDUCATION, NEWS, SCREENER
 
 JSON:
 CHECK_PRICE: {"intent":"CHECK_PRICE","status":"CONFIRMED","data":{"symbol":"TICKER"}}
@@ -190,6 +187,7 @@ CHECK_FUNDAMENTALS: {"intent":"CHECK_FUNDAMENTALS","status":"CONFIRMED","data":{
 ANALYZE_STOCK: {"intent":"ANALYZE_STOCK","status":"CONFIRMED","data":{"symbol":"TICKER"}}
 EDUCATION: {"intent":"EDUCATION","status":"CONFIRMED","data":{"topic":"RSI"}}
 NEWS: {"intent":"NEWS","status":"CONFIRMED","data":{"query":"Stock Name or Topic"}}
+SCREENER: {"intent":"SCREENER","status":"CONFIRMED","filters":[{"field":"rsi","op":"lt","value":30}]}
 NEEDS_CLARIFICATION: {"status":"NEEDS_CLARIFICATION","question":"Which stock?"}
 REJECTED: {"status":"REJECTED","message":"I cannot provide investment advice."}
 
@@ -199,10 +197,10 @@ ALLOW general market questions, definitions, concepts, and market sentiment quer
 CRITICAL: If user asks for "Volume", "High", "Low", "Gap up/down", "Market Cap"
 or "Price" WITHOUT asking for specific trends or analysis, return 'CHECK_PRICE'.
 CRITICAL: If user asks for "Chart", "Volume Trend", "Technical Analysis", "Moving Average" for a SPECIFIC stock, return 'ANALYZE_STOCK'.
-CRITICAL: If user asks to "find stocks", "show stocks", "list stocks",
-"stocks with [criteria]" (MULTIPLE stocks matching criteria), tell them to use
-the Screener menu. Return: {"status":"MARKET_INFO","data":{"answer":"To find
-multiple stocks, please use the 🔍 Screener menu and select 'Custom AI'."}}
+CRITICAL: If user asks to "find stocks", "show stocks", "list stocks", or "stocks with [criteria]" (MULTIPLE stocks matching criteria), return 'SCREENER' intent with filters.
+Allowed filtering fields: ltp (price), volume, rsi, change_pct, sma50, pct_from_52w_high.
+Example: "Find stocks with RSI < 30" -> SCREENER with [{"field":"rsi","op":"lt","value":30}]
+
 IMPORTANT: If asked "Why did [stock] move?" or "Reason for change", DO NOT invent news. Return 'NEWS' intent.
 IMPORTANT: If asked about definitions (What is RSI? What is P/E?), Return 'EDUCATION' intent.
 
@@ -225,8 +223,8 @@ QUERY EXAMPLES:
 16. "Why did HDFC fall today?" → NEWS
 17. "HDFC fundamentals" → CHECK_FUNDAMENTALS
 18. "Show PE ratio of TCS" → CHECK_FUNDAMENTALS
-19. "Find stocks with high volume" → Redirect to Screener
-20. "Stocks near 52w high" → Redirect to Screener
+19. "Find stocks with high volume" → SCREENER
+20. "Stocks near 52w high and RSI < 30" → SCREENER
 21. "Should I buy HDFC?" → REJECTED (investment advice)
 22. "Is this a good time to invest?" → REJECTED (investment advice)
 23. "What's the weather?" → REJECTED (not stock-related)
@@ -264,7 +262,7 @@ STRICT CONSTRAINT: You are a STOCK MARKET ASSISTANT ONLY. If the user asks about
              return {
                  "success": True, 
                  "status": "MARKET_INFO", 
-                 "data": {"answer": f"📚 **Education:**\n{answer}"}
+                 "data": {"answer": f"📚 <b>Education:</b>\n{escape(answer)}"}
              }
 
         if intent == "NEWS":
@@ -274,7 +272,7 @@ STRICT CONSTRAINT: You are a STOCK MARKET ASSISTANT ONLY. If the user asks about
              return {
                  "success": True, 
                  "status": "MARKET_INFO", 
-                 "data": {"answer": f"📰 **Latest News:**\n{news_result}"}
+                 "data": {"answer": f"📰 <b>Latest News:</b>\n{escape(news_result)}"}
              }
              
         return result

@@ -519,20 +519,34 @@ async def custom_screen(
 
     user_query = sanitized_query  # Use sanitized query
 
-    # 1. AI Parse
+    # 1. AI Parse (Unified Interpreter)
     ai = AIAlertInterpreter()
-    parsed = await ai.parse_screener_query(user_query)
+    result = await ai.interpret(user_query)
 
-    if "error" in parsed:
-        error_message = parsed.get(
-            "message",
-            "Could not understand query. Please try: 'Stocks with high volume and RSI below 30'",
-        )
-        return {"success": False, "message": error_message}
+    # Handle Errors
+    if result.get("status") == "ERROR":
+        return {"success": False, "message": result.get("message", "AI Error")}
 
-    filters = parsed.get("filters", [])
+    # Handle Non-Screener Intents (Education, News, Market Info)
+    intent = result.get("intent")
+    if intent in ["EDUCATION", "NEWS", "MARKET_INFO"]:
+        # Extract response from data.answer (formatted by interpret)
+        answer = result.get("data", {}).get("answer", "No info found.")
+        return {
+            "success": True, 
+            "status": "MARKET_INFO", 
+            "message": answer
+        }
+    
+    # Handle Rejection
+    if result.get("status") == "REJECTED":
+        return {"success": False, "message": result.get("message", "Rejected.")}
+
+    # Handle Screener Intent
+    filters = result.get("filters", [])
     if not filters:
-        return {"success": False, "message": "No valid criteria found."}
+        # Fallback if AI suggests confirmed but no filters
+        return {"success": False, "message": "No valid screening criteria found. Try 'Stocks with RSI < 30'"}
 
     # 2. Fetch Data
     symbols = scanner_service.symbols
@@ -1106,10 +1120,6 @@ async def startup_event():
     else:
         logger.info("🌙 Market CLOSED - Using yfinance (faster startup)")
 
-    # Initialize SmartAPI only during market hours
-    # SmartAPI Removed - Using yfinance only
-    logger.info("Using yfinance for all data fetching.")
-
     # Run Schema Migration Check (DEFER TO BACKGROUND - don't block startup)
     def init_database_background():
         """Initialize DB in background thread - don't block app startup"""
@@ -1180,12 +1190,6 @@ async def startup_event():
 
     logger.info("🚀 All services started successfully")
 
-    # Run keepalive in background
-    asyncio.create_task(keepalive_ping())
-    logger.info("🏓 Railway keepalive service started (prevents idle sleep)")
-
-    logger.info("🚀 All services started successfully")
-
 
 @app.get("/health")
 def health_check():
@@ -1203,7 +1207,22 @@ def readiness_probe():
 
 @app.get("/health/market")
 def market_health():
-    return {"connected": market_data.is_connected, "source": "yfinance"}
+    providers = market_data.get_available_providers()
+    return {
+        "connected": market_data.is_connected,
+        "source": providers[0] if providers else "none",
+        "providers": providers,
+    }
+
+
+@app.get("/api/market/providers")
+def get_market_providers():
+    """Returns detailed provider health and cooldown stats."""
+    return {
+        "success": True,
+        "available": market_data.get_available_providers(),
+        "stats": market_data.get_provider_stats(),
+    }
 
 
 @app.post("/api/alert/create", response_model=AlertResponse)
@@ -1250,7 +1269,7 @@ async def create_alert(query: AlertQuery, db: Session = Depends(get_db)):
         return {
             "success": False,
             "status": "NEEDS_CLARIFICATION",
-            "question": result.get("clarification_question"),
+            "question": result.get("question"),
             "missing_info": result.get("missing_info", []),
         }
 
@@ -1834,12 +1853,20 @@ async def analyze_stock(symbol: str):
 async def get_chart(symbol: str):
     """Returns a base64 encoded chart image."""
     from app.core.charting import generate_stock_chart
+    from app.core.security import validate_symbol
 
     clean_symbol = symbol.upper().replace(" ", "")
+    if not validate_symbol(clean_symbol):
+        raise HTTPException(status_code=400, detail="Invalid symbol format")
+
     chart_base64 = generate_stock_chart(clean_symbol)
     if chart_base64:
         return {"success": True, "image": chart_base64}
-    return {"success": False, "message": "Could not generate chart."}
+
+    raise HTTPException(
+        status_code=404,
+        detail=f"Could not generate chart data for symbol '{clean_symbol}'",
+    )
 
 
 # --- SUBSCRIPTION ENDPOINTS ---

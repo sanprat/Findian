@@ -8,10 +8,91 @@ logger = logging.getLogger(__name__)
 
 # Common Aliases (Moved from symbol_tokens.py)
 SYMBOL_ALIASES = {
-    "UBI": "UNIONBANK",
-    "RIL": "RELIANCE",
+    # Exact/common shorthand that fuzzy would get wrong
+    "HCL": "HCLTECH",
+    "HCL TECH": "HCLTECH",
+    "HCL TECHNOLOGIES": "HCLTECH",
+    "HCL TECHNOLOGY": "HCLTECH",
+    # SBI group
     "SBI": "SBIN",
-    "M&M": "M&M", 
+    "UBI": "UNIONBANK",
+    "STATE BANK": "SBIN",
+    "STATE BANK OF INDIA": "SBIN",
+    # RIL/Reliance
+    "RIL": "RELIANCE",
+    "RELIANCE IND": "RELIANCE",
+    "RELIANCE INDUSTRIES": "RELIANCE",
+    # Telecom
+    "AIRTEL": "BHARTIARTL",
+    "BHARTI AIRTEL": "BHARTIARTL",
+    # Tech
+    "INFOSYS": "INFY",
+    "WIPRO LTD": "WIPRO",
+    "TECH MAHINDRA": "TECHM",
+    "TCS LTD": "TCS",
+    "TATA CONSULTANCY": "TCS",
+    # HDFC group
+    "HDFC BANK": "HDFCBANK",
+    "HDFCBK": "HDFCBANK",
+    "HDFC LIFE": "HDFCLIFE",
+    # ICICI
+    "ICICI": "ICICIBANK",
+    "ICICI BANK": "ICICIBANK",
+    # Bajaj
+    "BAJAJ FINANCE": "BAJFINANCE",
+    "BAJAJ FINSERV": "BAJAJFINSV",
+    "BAJAJ AUTO": "BAJAJ-AUTO",
+    # L&T
+    "LT": "LT",
+    "L&T": "LT",
+    "L AND T": "LT",
+    "LARSEN": "LT",
+    "LARSEN AND TOUBRO": "LT",
+    # M&M
+    "M AND M": "M&M",
+    "MAHINDRA": "M&M",
+    "MAHINDRA AND MAHINDRA": "M&M",
+    # Kotak
+    "KOTAK BANK": "KOTAKBANK",
+    "KOTAK MAHINDRA": "KOTAKBANK",
+    # Axis
+    "AXIS BANK": "AXISBANK",
+    # Others
+    "TATA MOTORS": "TATAMOTORS",
+    "TATA STEEL": "TATASTEEL",
+    "TATA CONSUMER": "TATACONSUM",
+    "ASIAN PAINTS": "ASIANPAINT",
+    "HUL": "HINDUNILVR",
+    "HINDUSTAN UNILEVER": "HINDUNILVR",
+    "SUN PHARMA": "SUNPHARMA",
+    "DR REDDY": "DRREDDY",
+    "DR REDDYS": "DRREDDY",
+    "POWER GRID": "POWERGRID",
+    "ULTRA CEMCO": "ULTRACEMCO",
+    "ULTRATECH": "ULTRACEMCO",
+    "ULTRATECH CEMENT": "ULTRACEMCO",
+    "COAL INDIA": "COALINDIA",
+    "SBI LIFE": "SBILIFE",
+    "ADANI ENT": "ADANIENT",
+    "ADANI ENTERPRISES": "ADANIENT",
+    "ADANI PORTS": "ADANIPORTS",
+    "APOLLO HOSPITAL": "APOLLOHOSP",
+    "APOLLO HOSPITALS": "APOLLOHOSP",
+    "HERO MOTOCORP": "HEROMOTOCO",
+    "HERO MOTO": "HEROMOTOCO",
+    "INDUSIND BANK": "INDUSINDBK",
+    "JSW STEEL": "JSWSTEEL",
+    "NESTLE INDIA": "NESTLE",
+    "SHRIRAM FINANCE": "SHRIRAMFIN",
+    "LTI MINDTREE": "LTIM",
+    "LTIMINDTREE": "LTIM",
+    "GRASIM IND": "GRASIM",
+    "HINDALCO IND": "HINDALCO",
+    "EICHER MOTORS": "EICHERMOT",
+    "DIVIS LAB": "DIVISLAB",
+    "DIVI LAB": "DIVISLAB",
+    # Already correct — keep canonicals working
+    "M&M": "M&M",
     "TATAMOTORS": "TATAMOTORS",
     "LTIM": "LTIM",
     "ASHOKLEYLAND": "ASHOKLEY",
@@ -20,10 +101,15 @@ SYMBOL_ALIASES = {
 }
 
 def static_resolve_alias(symbol: str) -> str:
-    """Resolve common aliases to official NSE symbol"""
-    # Remove spaces (e.g., "TATA STEEL" -> "TATASTEEL")
-    clean_symbol = symbol.upper().replace(" ", "")
-    return SYMBOL_ALIASES.get(clean_symbol, clean_symbol)
+    """Resolve common aliases to official NSE symbol — checks with
+    spaces first (e.g. 'HCL TECHNOLOGIES'), then without spaces."""
+    upper = symbol.upper().strip()
+    # 1. Try with spaces preserved (covers multi-word aliases like "HCL TECHNOLOGIES")
+    if upper in SYMBOL_ALIASES:
+        return SYMBOL_ALIASES[upper]
+    # 2. Try space-stripped (covers "HDFCBANK" -> "HDFCBANK")
+    nospace = upper.replace(" ", "")
+    return SYMBOL_ALIASES.get(nospace, nospace)
 
 logger = logging.getLogger(__name__)
 

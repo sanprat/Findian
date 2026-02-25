@@ -5,8 +5,11 @@ from dotenv import load_dotenv
 load_dotenv(Path(__file__).parent.parent / ".env")  # Load from root .env
 
 import logging
+import os
+import re
 import aiohttp
 import html  # SECURITY: For escaping user input in HTML output
+from datetime import datetime
 from telegram import (
     Update,
     InlineKeyboardButton,
@@ -355,6 +358,72 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                                 await update.message.reply_text(
                                     f"⚠️ {json_data.get('message', 'Unknown Error')}"
                                 )
+                            elif json_data.get("status") == "MARKET_INFO":
+                                # Handle Text Response (Education/News)
+                                await update.message.reply_text(
+                                    f"💡 {json_data.get('message')}",
+                                    parse_mode="HTML"
+                                )
+                                # Clear state so next message is normal
+                                USER_STATES.pop(user_id, None)
+                                return
+                            elif json_data.get("status") == "ANALYZE_STOCK":
+                                # Handle stock analysis request (chart + technical analysis)
+                                symbol = json_data.get("symbol") or json_data.get("data", {}).get("symbol")
+                                if not symbol:
+                                    await update.message.reply_text("❓ Could not determine stock symbol.")
+                                else:
+                                    # Fetch Analysis and Chart
+                                    async with aiohttp.ClientSession() as analysis_session:
+                                        # 1. Get Text Analysis
+                                        async with analysis_session.get(
+                                            f"{BACKEND_URL}/api/analyze/{symbol}", headers=get_api_headers()
+                                        ) as resp:
+                                            analysis_data = await resp.json()
+
+                                        # 2. Get Chart (Image)
+                                        async with analysis_session.get(
+                                            f"{BACKEND_URL}/api/chart/{symbol}", headers=get_api_headers()
+                                        ) as chart_resp:
+                                            chart_data = await chart_resp.json()
+
+                                        if analysis_data.get("success"):
+                                            d = analysis_data["data"]
+
+                                            trend_emoji = "🚀" if d["trend"] == "BULLISH" else "📉"
+                                            vol_emoji = (
+                                                "🔥"
+                                                if "High" in d["vol_status"]
+                                                or "Explosion" in d["vol_status"]
+                                                else "📊"
+                                            )
+
+                                            msg = (
+                                                f"🔍 <b>Analysis: {d['symbol']}</b>\n"
+                                                f"━━━━━━━━━━━━━━━━━━━\n"
+                                                f"Price: <b>₹{d['price']}</b> ({d['change_percent']:+.2f}%)\n"
+                                                f"Trend: <b>{d['trend']}</b> {trend_emoji}\n"
+                                                f"Avg Vol (10d): {d['avg_volume']:,}\n"
+                                                f"Vol Today: <b>{d['volume']:,}</b>\n"
+                                                f"Status: {d['vol_status']} {vol_emoji}\n"
+                                                f"━━━━━━━━━━━━━━━━━━━"
+                                            )
+
+                                            # Send Chart if available
+                                            if chart_data.get("success"):
+                                                import base64
+
+                                                image_data = base64.b64decode(chart_data["image"])
+                                                await update.message.reply_photo(
+                                                    photo=image_data, caption=msg, parse_mode="HTML"
+                                                )
+                                            else:
+                                                await update.message.reply_text(msg, parse_mode="HTML")
+                                        else:
+                                            await update.message.reply_text(f"❌ Could not analyze {symbol}.")
+                                # Clear state so next message is normal
+                                USER_STATES.pop(user_id, None)
+                                return
                             else:
                                 results = json_data.get("data", [])
                                 count = json_data.get("count", 0)
@@ -1429,350 +1498,21 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    # --- AI PROCESSING ---
-    status_msg = await update.message.reply_text("🤔 Analysing...")
 
-    # Retrieve Context (last symbol)
-    user_context_data = USER_CONTEXT.get(user_id, {})
-
-    try:
-        async with aiohttp.ClientSession() as session:
-            async with session.post(
-                f"{BACKEND_URL}/api/alert/create",
-                json={
-                    "user_id": str(user_id),
-                    "query": text,
-                    "context": user_context_data,  # Pass context
-                },
-                headers=get_api_headers(),
-            ) as response:
-                if response.status != 200:
-                    text = await response.text()
-                    await status_msg.edit_text(
-                        f"❌ Backend Error {response.status}: {text[:50]}"
-                    )
-                    return
-
-                result = await response.json()
-
-        # --- HANDLE SCENARIOS ---
-        status = result.get("status")
-        intent = result.get("intent")
-
-        if status == "NEEDS_CLARIFICATION":
-            q_text = result.get("question") or "Could not understand request."
-            await status_msg.edit_text(f"❓ {q_text}")
-
-        elif status == "REJECTED":
-            await status_msg.edit_text(f"🛑 {result.get('message')}")
-
-        elif status == "MARKET_INFO":
-            await status_msg.edit_text(f"💡 {result.get('message')}")
-
-        elif status == "CREATED":
-            await status_msg.edit_text(result.get("message"))
-            # Save context if symbol present
-            if result.get("config", {}).get("symbol"):
-                USER_CONTEXT[user_id] = {
-                    "last_symbol": result.get("config", {}).get("symbol")
-                }
-
-        elif status == "PORTFOLIO_ADDED":
-            await status_msg.edit_text(result.get("message"))
-
-        elif status == "PORTFOLIO_DELETED":
-            await status_msg.edit_text(result.get("message"))
-
-        elif status == "PORTFOLIO_UPDATED":
-            await status_msg.edit_text(result.get("message"))
-
-        elif intent == "VIEW_PORTFOLIO":
-            # Fetch and display portfolio
-            await status_msg.edit_text("🔄 Fetching Portfolio...")
-            async with aiohttp.ClientSession() as session:
-                async with session.get(
-                    f"{BACKEND_URL}/api/portfolio/list?user_id={user_id}",
-                    headers=get_api_headers(),
-                ) as resp:
-                    if resp.status == 200:
-                        data = await resp.json()
-                        holdings = data.get("holdings", [])
-                        summary = data.get("summary", {})
-
-                        if not holdings:
-                            await status_msg.edit_text("💼 Your portfolio is empty.")
-                        else:
-                            # 1. HEADER
-                            total_val = summary.get("total_value", 0)
-                            total_pnl = summary.get("total_pnl", 0)
-                            total_pct = summary.get("total_pnl_percent", 0)
-                            ai_insight = data.get("ai_insight")
-
-                            pnl_emoji = "💰" if total_pnl >= 0 else "📉"
-                            sign = "+" if total_pnl >= 0 else ""
-
-                            msg = "📊 <b>Your Portfolio</b>\n"
-                            msg += f"Total Value: ₹{total_val:,.2f}\n"
-                            msg += f"Total P&L: {sign}₹{total_pnl:,.2f} ({sign}{total_pct:,.2f}%) {pnl_emoji}\n"
-
-                            if ai_insight:
-                                msg += (
-                                    f"\n💡 <b>AI Analysis:</b>\n<i>{ai_insight}</i>\n"
-                                )
-
-                            msg += "━━━━━━━━━━━━━━━━━━━\n\n"
-
-                            # 2. HOLDINGS LIST
-                            for h in holdings:
-                                sym = h["symbol"]
-                                qty = h["quantity"]
-                                avg = h["avg_price"]
-                                ltp = h["ltp"]
-                                pnl = h["pnl"]
-                                pnl_pct = h["pnl_percent"]
-                                val = h["current_value"]
-
-                                row_emoji = "📈" if pnl >= 0 else "📉"
-                                row_sign = "+" if pnl >= 0 else ""
-
-                                msg += f"<b>{sym}</b> | {qty} shares\n"
-                                msg += f"Buy: ₹{avg:,.2f} → Now: ₹{ltp:,.2f}\n"
-                                # msg += f"P&L: {row_sign}₹{pnl:,.2f} ({row_sign}{pnl_pct:,.2f}%) {row_emoji}\n" # Simplified list
-                                msg += f"Value: ₹{val:,.2f} ({row_sign}{pnl_pct:,.2f}%) {row_emoji}\n\n"
-
-                            msg += "━━━━━━━━━━━━━━━━━━━\n"
-                            msg += "Last updated: Just now"
-
-                            # 3. INLINE BUTTONS
-                            keyboard = [
-                                [
-                                    InlineKeyboardButton(
-                                        "Details", callback_data="p_details"
-                                    ),
-                                    InlineKeyboardButton(
-                                        "Performance", callback_data="p_perf"
-                                    ),
-                                    InlineKeyboardButton(
-                                        "Add Position", callback_data="p_add"
-                                    ),
-                                ]
-                            ]
-                            reply_markup = InlineKeyboardMarkup(keyboard)
-
-                            await status_msg.edit_text(
-                                msg, parse_mode="HTML", reply_markup=reply_markup
-                            )
-                    else:
-                        await status_msg.edit_text("❌ Failed to fetch portfolio.")
-
-        elif status == "FUNDAMENTALS":
-            d = result.get("data", {})
-            symbol = d.get("symbol", "Stock")
-
-            # Format numbers
-            pe = d.get("pe_ratio")
-            pe_str = f"{pe:.2f}" if pe else "N/A"
-
-            roe = d.get("roe")
-            roe_str = f"{roe * 100:.2f}%" if roe else "N/A"
-
-            mc = d.get("market_cap")
-
-            def fmt_mc(n):
-                if not n:
-                    return "N/A"
-                if n >= 1e11:
-                    return f"₹{n / 1e7:,.0f} Cr"  # > 1B
-                if n >= 1e7:
-                    return f"₹{n / 1e7:,.0f} Cr"
-                return f"₹{n:,.0f}"
-
-            mc_str = fmt_mc(mc)
-            pb = d.get("pb_ratio")
-            pb_str = f"{pb:.2f}" if pb else "N/A"
-            div = d.get("dividend_yield")
-            div_str = f"{div * 100:.2f}%" if div else "N/A"
-
-            msg = (
-                f"📊 <b>{symbol} Fundamentals</b>\n"
-                f"━━━━━━━━━━━━━━━━━━━\n"
-                f"P/E Ratio: <b>{pe_str}</b>\n"
-                f"ROE: <b>{roe_str}</b>\n"
-                f"P/B Ratio: {pb_str}\n"
-                f"Div Yield: {div_str}\n"
-                f"Market Cap: {mc_str}\n"
-                f"Sector: {d.get('sector', 'N/A')}\n"
-                f"━━━━━━━━━━━━━━━━━━━\n"
-                f"<i>Data provided by Yahoo Finance</i>"
-            )
-            await status_msg.edit_text(msg, parse_mode="HTML")
-
-        elif intent == "CHECK_PRICE":
-            symbol = result.get("data", {}).get("symbol")
-            if not symbol:
-                await status_msg.edit_text("❓ Which stock?")
-            else:
-                # Store Context
-                USER_CONTEXT[user_id] = {"last_symbol": symbol}
-
-                async with aiohttp.ClientSession() as session:
-                    async with session.get(
-                        f"{BACKEND_URL}/api/quote/{symbol}", headers=get_api_headers()
-                    ) as resp:
-                        if resp.status == 200:
-                            json_res = await resp.json()
-                            if json_res.get("success"):
-                                q = json_res["data"]
-
-                                emoji = "🚀" if q["ltp"] >= q["close"] else "🔻"
-                                color = "🟢" if q["ltp"] >= q["close"] else "🔴"
-                                diff = q["ltp"] - q["close"]
-                                pct = (diff / q["close"]) * 100 if q["close"] > 0 else 0
-
-                                msg = (
-                                    f"{emoji} <b>{q['symbol']}</b>\n"
-                                    f"━━━━━━━━━━━━━━━━━━━\n"
-                                    f"Price: <b>₹{q['ltp']:,.2f}</b>\n"
-                                    f"Change: {color} {diff:+.2f} ({pct:+.2f}%)\n"
-                                    f"Vol: {q['volume']:,}\n"
-                                    f"H/L: {q['high']:,.2f} / {q['low']:,.2f}\n"
-                                    f"━━━━━━━━━━━━━━━━━━━\n"
-                                    f"🕒 Live Quote"
-                                )
-
-                                # Action Buttons
-                                # (Add to Portfolio needs a specific handler, keeping it simple for now)
-                                # keyboard = [[InlineKeyboardButton("➕ Add to Portfolio", callback_data=f"p_add_auto_{q['symbol']}")]]
-                                await status_msg.edit_text(msg, parse_mode="HTML")
-                            else:
-                                await status_msg.edit_text(
-                                    f"❌ Could not find quote for {symbol}."
-                                )
-                        else:
-                            await status_msg.edit_text("❌ Quote Service Error.")
-
-        elif intent == "ANALYZE_STOCK":
-            symbol = result.get("data", {}).get("symbol")
-            if not symbol:
-                await status_msg.edit_text("❓ Which stock?")
-            else:
-                # Fetch Analysis
-                async with aiohttp.ClientSession() as session:
-                    # 1. Get Text Analysis
-                    async with session.get(
-                        f"{BACKEND_URL}/api/analyze/{symbol}", headers=get_api_headers()
-                    ) as resp:
-                        analysis_data = await resp.json()
-
-                    # 2. Get Chart (Image)
-                    async with session.get(
-                        f"{BACKEND_URL}/api/chart/{symbol}", headers=get_api_headers()
-                    ) as chart_resp:
-                        chart_data = await chart_resp.json()
-
-                    if analysis_data.get("success"):
-                        d = analysis_data["data"]
-
-                        trend_emoji = "🚀" if d["trend"] == "BULLISH" else "📉"
-                        vol_emoji = (
-                            "🔥"
-                            if "High" in d["vol_status"]
-                            or "Explosion" in d["vol_status"]
-                            else "📊"
-                        )
-
-                        msg = (
-                            f"🔍 <b>Analysis: {d['symbol']}</b>\n"
-                            f"━━━━━━━━━━━━━━━━━━━\n"
-                            f"Price: <b>₹{d['price']}</b> ({d['change_percent']:+.2f}%)\n"
-                            f"Trend: <b>{d['trend']}</b> {trend_emoji}\n"
-                            f"Avg Vol (10d): {d['avg_volume']:,}\n"
-                            f"Vol Today: <b>{d['volume']:,}</b>\n"
-                            f"Status: {d['vol_status']} {vol_emoji}\n"
-                            f"━━━━━━━━━━━━━━━━━━━"
-                        )
-
-                        # Send Chart if available
-                        if chart_data.get("success"):
-                            import base64
-
-                            image_data = base64.b64decode(chart_data["image"])
-                            await update.message.reply_photo(
-                                photo=image_data, caption=msg, parse_mode="HTML"
-                            )
-                            await status_msg.delete()  # Remove "Analysing..." message
-                        else:
-                            await status_msg.edit_text(msg, parse_mode="HTML")
-                    else:
-                        await status_msg.edit_text(f"❌ Could not analyze {symbol}.")
-
-        elif status == "ANALYZE_STOCK":
-            # Handle when backend returns status directly
-            symbol = result.get("symbol") or result.get("data", {}).get("symbol")
-            if not symbol:
-                await status_msg.edit_text("❓ Which stock?")
-            else:
-                # Fetch Analysis
-                async with aiohttp.ClientSession() as session:
-                    # 1. Get Text Analysis
-                    async with session.get(
-                        f"{BACKEND_URL}/api/analyze/{symbol}", headers=get_api_headers()
-                    ) as resp:
-                        analysis_data = await resp.json()
-
-                    # 2. Get Chart (Image)
-                    async with session.get(
-                        f"{BACKEND_URL}/api/chart/{symbol}", headers=get_api_headers()
-                    ) as chart_resp:
-                        chart_data = await chart_resp.json()
-
-                    if analysis_data.get("success"):
-                        d = analysis_data["data"]
-
-                        trend_emoji = "🚀" if d["trend"] == "BULLISH" else "📉"
-                        vol_emoji = (
-                            "🔥"
-                            if "High" in d["vol_status"]
-                            or "Explosion" in d["vol_status"]
-                            else "📊"
-                        )
-
-                        msg = (
-                            f"🔍 <b>Analysis: {d['symbol']}</b>\n"
-                            f"━━━━━━━━━━━━━━━━━━━\n"
-                            f"Price: <b>₹{d['price']}</b> ({d['change_percent']:+.2f}%)\n"
-                            f"Trend: <b>{d['trend']}</b> {trend_emoji}\n"
-                            f"Avg Vol (10d): {d['avg_volume']:,}\n"
-                            f"Vol Today: <b>{d['volume']:,}</b>\n"
-                            f"Status: {d['vol_status']} {vol_emoji}\n"
-                            f"━━━━━━━━━━━━━━━━━━━"
-                        )
-
-                        # Send Chart if available
-                        if chart_data.get("success"):
-                            import base64
-
-                            image_data = base64.b64decode(chart_data["image"])
-                            await update.message.reply_photo(
-                                photo=image_data, caption=msg, parse_mode="HTML"
-                            )
-                            await status_msg.delete()  # Remove "Analysing..." message
-                        else:
-                            await status_msg.edit_text(msg, parse_mode="HTML")
-                    else:
-                        await status_msg.edit_text(f"❌ Could not analyze {symbol}.")
-
-        elif status == "ERROR":
-            await status_msg.edit_text(
-                f"❌ {result.get('message', 'An error occurred.')}"
-            )
-
-        else:
-            await status_msg.edit_text("⚠️ Unknown Response.")
-
-    except Exception as e:
-        logger.error(f"Error: {e}")
-        await status_msg.edit_text("❌ System Error.")
+    # --- DIRECT MESSAGE RESPONSE (NO AI) ---
+    # AI is ONLY available through Custom AI menu
+    await update.message.reply_text(
+        "👋 I'm here to help! Please use the menu buttons below:\n\n"
+        "🔍 **Screener** → Custom AI (for questions, news, education)\n"
+        "💼 **Portfolio** → Manage holdings\n"
+        "📊 **Stock Tools** → Charts, analysis, prices\n"
+        "🔔 **Alerts** → Set price alerts\n\n"
+        "💡 Tip: Use '🤖 Custom AI' in the Screener menu to ask questions like:\n"
+        "• 'What is RSI?'\n"
+        "• 'News on TCS'\n"
+        "• 'Find stocks with high volume'",
+        parse_mode="Markdown"
+    )
 
 
 async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
